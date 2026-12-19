@@ -1,54 +1,51 @@
 ---
 name: figure-text-bilingual-fixer
-description: Correct scientific figure labels, scientific symbols/units, and English/Chinese/bilingual typography under strict non-target preservation (G04). Uses a lightweight 4-channel pipeline (inspect -> G image-edit / V lossless SVG / P Pillow fallback / D honest degradation -> equivalence-folded audit) with quantitative visual-width pre-budgeting, atomic non-splitting line wrap, LaTeX-to-Unicode normalization, multi-panel disambiguation, and heterogeneous output_contract validation.
+description: 科研绘图文字修正与中英双语排版 Skill（G04）。依据错字修正表、科学符号/单位规范、字体规则与中英对照表，调用生图/修图模型或矢量编辑精准更新科研图稿文字标签、无缝清理指定删除项、防止长标签拥挤遮挡、100% 保留非目标图形与科学限定语，并产出严格符合 output_contract 的图片、核对文件与 result.json。触发词：文字修正、标签替换、中英双语排版、科学符号、阈值删除、科研绘图排版、figure text correction、bilingual label layout。
 license: MIT
 metadata:
-  version: "7.2.0"
-  compatibility: "Python 3.9+ stdlib (optional Pillow / rsvg-convert / resvg / cairosvg)"
+  version: "7.4.0"
+  compatibility: "Python 3.9+ stdlib (optional Pillow / cairosvg / rsvg-convert)"
 ---
 
-# 科研绘图｜G04 文字修正与中英双语排版（v7.2）
+# 科研绘图｜G04 文字修正与中英双语排版
 
-## 三条硬红线
+## 硬约束（三段式）
 
-1. **严格对齐契约与单一目标语种**：严格按 `/input/case.json` 的 `output_contract` 在 `/app/output/` 交付目标语言版本图片、逐条 `label_checks` 与 `/app/output/result.json`（标量 `0`/`False` 绝不判空，严禁泄漏 Schema 元关键字，不输出未请求的额外语种副本）。
-2. **科学保真与事实零越界**：
-   - 仅按给定对照表修正标签与符号，**严禁因中文题面提示把要求 `en` 的图稿译为中文，严禁脱离对照表臆造术语**；
-   - **0% 删减科学限定语**（`p < 0.05`、`n = 6`、`R²`、温度/浓度/对照条件）及单位大小写（`mW`≠`MW`、`µM`≠`mM`）；
-   - 保持非目标曲线、坐标轴、图例与配色原样不变；**绝不把磁盘已有合法图片路径清空为 `null`/`[]`**。
-3. **零假视觉操作与预算上限**：**严禁在纯文本容器内编造“已肉眼查看 PNG 检查重叠/效果”等假视觉检查**；`audit` 返回 `1` 时仅定向修复 `[ERROR]`（最多 **2 轮**），全流程严控 **≤ 32 请求 / ≤ 630 秒**。
+- **01 交付要求**：严格按输入 `output_contract` 与 `FORMAT.md` 在 `/app/output/` 产出更新后图片（**仅目标语言版本，不产出未请求的额外语种副本**）、契约要求的独立核对文件（如 `labels_check.json`）及 `/app/output/result.json`（含 `case_id`、`status` 与全部必填字段，标量 `0`/`False` 不判空）。
+- **02 事实与保真边界（严禁越界）**：
+  1. 仅按给定任务、对照词表（如 `terms.json`）与字体规范（如 `font_rules.json`）修正文字与科学符号，**严禁脱离词表自译术语、严禁因中文提问把要求英文（`en`）的图稿改译为中文**；
+  2. **0% 删减科学限定语**（`p < 0.05`、`n = 6`、`R²`、温度/浓度/对照条件）并严守单位大小写（`mW`≠`MW`、`µM`≠`mM`）；遇到明确要求删除的标签或冗余阈值时，无缝复原局部背景且不损及相邻线条或边框；
+  3. **严禁在纯文本容器内编造“目视查看 PNG 检查重叠/效果”等假视觉操作**；
+  4. 除目标标签外，保持原有曲线、图形、箭头、配色与指示线 100% 不变；**严禁把磁盘已有合法图片路径清空为 `null`/`[]`**。
+- **03 异常处理与预算**：`audit` 返回 `1` 时仅针对 `[ERROR]` 定向修复，**上限 2 轮**；受阻或超限则按 `partial` / `needs_review` 诚实写明 `uncertainty` 落盘，全流程严控 **≤ 32 次请求 / ≤ 630 秒**。
 
 ---
 
 ## 四步执行流水线
 
-### 第 1 步：前置探底、排版预预算与通道路由（`inspect`）
+### Step 1：前置探底与工具路由（`inspect`）
+运行探底命令（挂载路径一般为 `/skills/weekly-skill/scripts/figure_tool.py`，本地运行用 `scripts/figure_tool.py`）：
 ```bash
-SKILL_DIR="${SKILL_DIR:-/skills/weekly-skill}"
-python3 -B "$SKILL_DIR/scripts/label_fix_guard.py" inspect \
-  --input /input --work /app/work --output /app/output
+python3 -B /skills/weekly-skill/scripts/figure_tool.py inspect --input /input --work /app/work --output /app/output
 ```
-阅读 `/app/work/inspect_report.json`（及 `/app/work/inspect_summary.md`），锁定 `case_id`、`target_language`、`output_contract`（含 `required_fields`、`required_files`、`status_enum`）、`label_tasks`、`layout_budget` 与 `recommended_channel`。
-- **合并运行时挂载工具**：若 `agent_tool_override_hint=true` 且上下文挂载了生图/修图 MCP 或内置 Tool，**无条件升级为通道 `G`**！
+读取 `/app/work/inspect_report.json`，获取 `case_id`、`target_language`、`output_contract`、`aux_input_files`、`font_rules`、`label_tasks`、`pre_budget`、`env` 与 `recommended_channel`。若 `aux_input_files` 列出 `/input/task.md`、`/input/capability_scope.json`、`/input/font_rules.json` 或 `/input/terms.json`，直接原文读全核对。**合并自身上下文挂载的生图/修图 MCP 或内置 Tool**：若 `agent_tool_override_hint=true` 且上下文可用生图/修图工具，无条件升级为通道 `G`。
 
-### 第 2 步：加载排版与契约参考
-按需阅读 [references/contract-schema.md](references/contract-schema.md) 与 [references/typography-layout-guide.md](references/typography-layout-guide.md)。依据 `layout_budget` 锁定每条标签的 `atomic_wrapped_text`（防劈裂 `数值+单位`/`p<0.05`/化学式）、`latex_to_unicode_hints` 与 `layout_tier`（`normal` / `wrap` / `callout_bilingual`）。
+### Step 2：契约与排版参考加载（必读）
+读取 `FORMAT.md`（输出契约与路径规则）及 `references/typography-and-symbols.md`（科学符号转写、原子防劈裂与布局阶梯）。结合 `pre_budget` 与 `font_rules` 锁定每条标签的 `atomic_wrapped_text`（禁止劈裂 `数值+单位`/`p<0.05`/化学式）、`latex_to_unicode_hints` 转写结果与 `layout_tier`（`normal` / `wrap` / `callout_bilingual`；纯中文/纯英文密集流程图保持原节点框内整洁换行，不额外加双语外移引导线）。
 
-### 第 3 步：四通道精准执行与产物落盘
-| 通道 | 触发条件 | 核心执行方式与出口 |
+### Step 3：四通道单批更新与语义复核
+| 路由 | 触发条件 | 核心执行方式与降级出口 |
 | :--- | :--- | :--- |
-| **G（受控单批生图/修图）** | 位图输入或题面强制生图，且存在生图/修图工具（`resources.yaml` 或运行时挂载 Tool） | 直接传入干净 `/input/<原图>`，在单批 Prompt 中锁死 `target_language`、每条 `atomic_wrapped_text`、`layout_directive`（`callout_bilingual` 主行 100% + 副行 80% + 空白区细引导线）、多子图 `panel`/`occurrence_index` 锚点及非目标图形像素保真。仅当局部微改出现非目标区漂移时可选调用 `scripts/typeset.py composite --auto-boxes` 锁定底图；生图失败重试 ≤ 1 次，否则转 `P`/`D`。 |
-| **V（可编辑 SVG 无损编辑）** | `.svg` 含匹配 `<text>` 且未强制位图生图 | 用 `label_fix_guard.py patch-svg --input-svg ... --output-svg ... --edits ...`（或直接精准改 `<text>`/`<tspan>`）完成 `panel`/`occurrence_index` 消歧与原子断行缩字号，按探测引擎导出 PNG；无栅格引擎则保留 `.svg` 并如实标 `partial`。 |
-| **P（Pillow 局部回退）** | 位图输入且完全无生图工具，但存在 `PIL` 与可用字体 | 调用 `scripts/typeset.py render` 采样底色与自适应文字反差重绘，并在 `result.json` 注明 `renderer: "pillow_fallback"`；缺字体转 `D`。 |
-| **D（诚实降级）** | 无可用图形工具链、原图损坏或对照表冲突 | 严禁伪造空图；落盘完整 `label_checks`、`status: "needs_review"` 与具体 `uncertainty`。 |
+| **G（受控单批生图/修图）** | 有生图/修图工具且输入为位图或题面强制生图 | 直接传入干净原图按图单批调用生图/修图工具，Prompt 锁定目标语言、逐条精确替换与无缝删除项、`font_rules`、`atomic_wrapped_text`、`layout_directive` 及非目标区 100% 保真；失败重试 ≤ 1 次否则转 `P`/`D`。 |
+| **V（矢量无损编辑）** | 可编辑 `.svg`（`svg_editable_text_count > 0`）且未强制位图生图 | 精准替换 `<text>`/`<tspan>`（用 `panel`/`occurrence_index` 消歧）并按 `pre_budget` 换行缩字号，用探测引擎导出目标图；转曲/无引擎可转 `G` 或留 `.svg` 标 `partial`。 |
+| **P（Pillow 局部回退）** | 位图且完全无生图工具，但有 `PIL` 与匹配字体 | 局部采样底色遮罩重绘，在 `result.json` 声明 `renderer: "Pillow_fallback"`；缺字体转 `D`。 |
+| **D（诚实降级）** | 无可用工具链、原图损坏或对照表冲突 | 不造假画空图；落盘完整核对记录、`status: "needs_review"` 与 `uncertainty`。 |
 
-完成图稿后，按 [references/contract-schema.md](references/contract-schema.md) 末尾清单做一轮科学语义自核，写出 `/app/output/result.json`（若 `output_contract.status_enum` 声明了合法状态值则严格匹配之，否则成功时写 `"completed"` 或 `"success"`）。
+完成图形生成后，按 `FORMAT.md` 第六节执行一轮 **AI 科学语义自核**，再写出契约要求的独立核对文件（如 `/app/output/labels_check.json`）与 `/app/output/result.json`。
 
-### 第 4 步：确定性等价折叠审计（`audit`）
+### Step 4：确定性等价折叠审计（`audit`）
 ```bash
-SKILL_DIR="${SKILL_DIR:-/skills/weekly-skill}"
-python3 -B "$SKILL_DIR/scripts/label_fix_guard.py" audit \
-  --input /input --output /app/output --work /app/work
+python3 -B /skills/weekly-skill/scripts/figure_tool.py audit --input /input --output /app/output --work /app/work
 ```
-- 退出码 `0`：通过（`[WARN]` 为软提示，无需返修），直接简明汇报交付物、改动摘要与任何受限说明。
-- 退出码 `1`：仅针对 `[ERROR]` 定向修复（上限 **2 轮**）；若 2 轮后仍受环境限制，保留磁盘合法图片路径并诚实标 `partial` / `needs_review` 收口。
+- 退出码 `0`：通过（允许 `[WARN]` 软提醒），直接交付。
+- 退出码 `1`：仅针对 `[ERROR]` 定向修复（最多 **2 轮**）；2 轮后仍无法全清时保留磁盘已有合法图片路径并诚实标注 `partial` 或 `needs_review` 结束。
