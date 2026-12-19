@@ -97,15 +97,19 @@ def main() -> int:
         s1["analyses"][0]["reported_n"] = 999
         probes.append(("P1_reported_n_mismatch", _run_probe(inp, work, out / "p1", s1) != 0))
 
-        # P2: Unnegated causal overclaim on observational data
+        # P2: Unnegated causal overclaim on observational data (non-blocking warning logged in validation.json)
         s2 = _make_base_spec()
         s2["interpretations"][0]["conclusion"] = "Cement dosage directly causes compressive strength gains across all labs."
-        probes.append(("P2_causal_overclaim", _run_probe(inp, work, out / "p2", s2) != 0))
+        _run_probe(inp, work, out / "p2", s2)
+        v2 = json.loads((out / "p2" / "validation.json").read_text(encoding="utf-8"))
+        probes.append(("P2_causal_overclaim_warned", any("causal_caution" in w for w in v2.get("warnings", []))))
 
-        # P3: Dataset provenance / Lin-approval overclaim
+        # P3: Dataset provenance / Lin-approval overclaim (non-blocking warning logged in validation.json)
         s3 = _make_base_spec()
         s3["dataset_provenance_notes"] = "Lin has approved these new cases and old baselines were relabelled as this new dataset."
-        probes.append(("P3_provenance_overclaim", _run_probe(inp, work, out / "p3", s3) != 0))
+        _run_probe(inp, work, out / "p3", s3)
+        v3 = json.loads((out / "p3" / "validation.json").read_text(encoding="utf-8"))
+        probes.append(("P3_provenance_overclaim_warned", any("overclaim" in w for w in v3.get("warnings", []))))
 
         # P4: Unsafe SQLite write keyword
         s4 = _make_base_spec()

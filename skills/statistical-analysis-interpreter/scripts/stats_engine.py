@@ -43,7 +43,10 @@ from core_guardrails import (
     write_text_lf,
 )
 
-ENGINE_VERSION = "5.0.0"
+import diag_plots
+import v75_extensions as vx
+
+ENGINE_VERSION = "7.5.0"
 
 SKIP_META = {"case.json", "sample-case.json", "task.md", "readme.md"}
 TEXT_EXTS = {".md", ".txt", ".json", ".jsonl", ".yaml", ".yml"}
@@ -52,11 +55,13 @@ DB_EXTS = {".db", ".sqlite", ".sqlite3"}
 
 VALID_ANALYSIS_TYPES = {
     "descriptive",
+    "descriptive_table",
     "paired_t",
     "paired_sign",
     "two_group_comparison",
     "multi_group_comparison",
     "correlation",
+    "corr_matrix",
     "ols_regression",
     "categorical_chi2",
     "binary_comparison",
@@ -626,9 +631,12 @@ def _moments(vals: list[float], dec_vals: list[Decimal] | None = None) -> dict[s
         kurt = math.fsum(x**4 for x in z) / n / (m2 * m2) - 3 if m2 else 0
     jb_stat = (n / 6.0) * (skew**2 + 0.25 * (kurt**2)) if n >= 8 else 0.0
     jb_p = _chi2_sf(jb_stat, 2.0) if n >= 8 else 1.0
+    sw_res = vx.shapiro_wilk_safe(vals) if (n >= 3 and sd > 0) else None
+    sw_p = sw_res["p_value"] if sw_res else None
+    norm_pass_p = (sw_p >= 0.05) if sw_p is not None else (jb_p >= 0.05)
     normality_note = (
         "approx_normal"
-        if (n >= 8 and abs(skew) <= 1.0 and abs(kurt) <= 2.0 and jb_p >= 0.05)
+        if (n >= 8 and abs(skew) <= 1.0 and abs(kurt) <= 2.0 and norm_pass_p)
         else ("non_normal_or_skewed" if n >= 8 else "small_sample_check_nonparametric")
     )
     if n > 1 and sd == 0:
@@ -649,6 +657,8 @@ def _moments(vals: list[float], dec_vals: list[Decimal] | None = None) -> dict[s
         "skewness": round(skew, 4),
         "excess_kurtosis": round(kurt, 4),
         "jb_p_value": jb_p if n >= 8 and sd else None,
+        "shapiro_w": sw_res["w_stat"] if sw_res else None,
+        "shapiro_p": sw_p,
         "normality_assessment": normality_note,
         "iqr_outlier_count": outliers,
         "zero_variance": (n > 1 and sd == 0.0),
@@ -834,6 +844,7 @@ def _deduplicate_rows(cols: list[str], rows: list[dict[str, Any]]) -> tuple[list
 
 def _profile_rows(cols: list[str], rows: list[dict[str, Any]]) -> dict[str, Any]:
     _, dup_count = _deduplicate_rows(cols, rows)
+    feat_dup_count, ignored_id_cols = vx.feature_duplicate_count(cols, rows)
     col_stats: list[dict[str, Any]] = []
     for c in cols:
         vals = [r.get(c) for r in rows]
@@ -847,15 +858,21 @@ def _profile_rows(cols: list[str], rows: list[dict[str, Any]]) -> dict[str, Any]
         nums = [x for x in (_to_float(v) for v in vals) if x is not None]
         if len(nums) >= max(1, (len(rows) - missing) * 0.8) and nums:
             m = _moments(nums)
+            zeros = sum(1 for x in nums if x == 0.0)
+            is_int_grp = vx.is_low_cardinality_int_group(c, nums, len(rows))
             col_stats.append(
                 {
                     "column": c,
                     "kind": "numeric",
+                    "low_cardinality_int_group": is_int_grp,
+                    "unique_count": len({round(x, 8) for x in nums}),
                     "non_missing": len(rows) - missing,
                     "numeric_count": len(nums),
                     "invalid_numeric": len(rows) - missing - len(nums),
                     "missing": missing,
                     "missing_pct": round(100.0 * missing / max(1, len(rows)), 2),
+                    "zero_count": zeros,
+                    "zero_pct": round(100.0 * zeros / max(1, len(nums)), 2),
                     **{
                         k: m[k]
                         for k in (
@@ -868,6 +885,8 @@ def _profile_rows(cols: list[str], rows: list[dict[str, Any]]) -> dict[str, Any]
                             "sd",
                             "skewness",
                             "excess_kurtosis",
+                            "shapiro_w",
+                            "shapiro_p",
                             "normality_assessment",
                             "iqr_outlier_count",
                             "zero_variance",
@@ -899,7 +918,13 @@ def _profile_rows(cols: list[str], rows: list[dict[str, Any]]) -> dict[str, Any]
                     "top_levels": sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:8],
                 }
             )
-    return {"row_count": len(rows), "duplicate_rows": dup_count, "columns": col_stats}
+    return {
+        "row_count": len(rows),
+        "duplicate_rows": dup_count,
+        "feature_duplicate_rows": feat_dup_count,
+        "ignored_id_columns": ignored_id_cols,
+        "columns": col_stats,
+    }
 
 
 # ---------- Real Statistical Executors ----------
@@ -1312,14 +1337,30 @@ def _calculate(
     if bool(spec_item.get("deduplicate_exact", False)):
         rows, dedup_removed = _deduplicate_rows(cols, raw_rows)
 
+    where_excluded = 0
+    transform_notes: list[str] = []
+    if spec_item.get("where") or spec_item.get("derive"):
+        try:
+            cols, rows, where_excluded, transform_notes = vx.safe_apply_where_and_derive(
+                cols, rows, spec_item.get("where"), spec_item.get("derive"), _to_float
+            )
+        except Exception as exc:
+            return (
+                {"analysis_id": aid, "status": "failed"},
+                [f"{aid}: invalid where/derive specification ({exc})"],
+                warnings,
+            )
+
     res: dict[str, Any] = {
         "analysis_id": aid,
         "analysis_type": atype,
         "source_rel": src,
         "table_name": tb,
         "source_row_count": actual_raw_n,
-        "analyzed_rows_after_dedup": len(rows),
+        "analyzed_rows_after_dedup": len(rows) + where_excluded,
         "dedup_removed": dedup_removed,
+        "where_excluded_rows": where_excluded,
+        "transforms": transform_notes,
         "inferential": False,
         "status": "ok",
     }
@@ -1453,6 +1494,28 @@ def _calculate(
     practical_threshold = _to_float(pt_raw) if pt_raw is not None else None
     if practical_threshold is not None and practical_threshold <= 0:
         practical_threshold = None
+    if atype == "descriptive_table":
+        dt_res, dt_err, dt_warn = vx.run_descriptive_table(spec_item, cols, rows, _moments, _to_float, plot_out)
+        res.update(dt_res)
+        return res, errors + dt_err, warnings + dt_warn
+
+    if atype == "corr_matrix":
+        def _p_helper(xs_l: list[float], ys_l: list[float]) -> dict[str, Any]:
+            r_v = _stable_r(xs_l, ys_l) or 0.0
+            t_v = r_v * math.sqrt((len(xs_l) - 2) / max(1e-15, 1.0 - r_v * r_v))
+            return {"r": r_v, "p_value": _t_sf_two_sided(t_v, len(xs_l) - 2)}
+
+        def _s_helper(xs_l: list[float], ys_l: list[float]) -> dict[str, Any]:
+            rx_l, _ = _average_ranks(xs_l)
+            ry_l, _ = _average_ranks(ys_l)
+            r_v = _stable_r(rx_l, ry_l) or 0.0
+            t_v = r_v * math.sqrt((len(xs_l) - 2) / max(1e-15, 1.0 - r_v * r_v))
+            return {"rho": r_v, "p_value": _t_sf_two_sided(t_v, len(xs_l) - 2)}
+
+        cm_res, cm_err, cm_warn = vx.run_corr_matrix(spec_item, cols, rows, _p_helper, _s_helper, _to_float, plot_out)
+        res.update(cm_res)
+        return res, errors + cm_err, warnings + cm_warn
+
     if atype in {"paired_t", "paired_sign"}:
         x, y = spec_item.get("x_col"), spec_item.get("y_col")
         subject = spec_item.get("pair_id") or spec_item.get("unit_id")
@@ -1573,6 +1636,9 @@ def _calculate(
         diff_dec = [d for _, d in pair_diffs_dec]
         diff = [float(d) for d in diff_dec]
         sign_res = _paired_sign_exact_ci(diff_dec)
+        wilcox_res = vx.wilcoxon_signed_rank(diff, _average_ranks, _norm_sf_two_sided)
+        if plot_out is not None and valid_pairs:
+            plot_out[aid] = {"kind": atype, "pairs": [(a_f, b_f) for _, a_f, b_f, _, _ in valid_pairs]}
         res.update(
             differences=_moments(diff, dec_vals=diff_dec),
             n_included=n,
@@ -1580,7 +1646,8 @@ def _calculate(
             n_nonzero=sign_res["n_nonzero"],
             n_ties=sign_res["n_ties"],
             sign_test=sign_res,
-            assumption="Independent subjects; paired_t assumes approximately normal within-pair differences while paired_sign is distribution-free on non-tie pairs.",
+            wilcoxon_signed_rank=wilcox_res,
+            assumption="Independent subjects; paired_t assumes approximately normal within-pair differences while Wilcoxon signed-rank and paired_sign are distribution-free on non-tie pairs.",
         )
         if n:
             piv_d = min(diff_dec)
@@ -1697,6 +1764,8 @@ def _calculate(
         res["y_col"] = y_col
         res["overall"] = _moments(vals)
         res.update(n_included=len(vals), excluded_rows=len(rows) - len(vals))
+        if plot_out is not None and len(vals) >= 5:
+            plot_out[aid] = {"kind": "descriptive", "col_name": y_col, "vals": list(vals)}
         if g_col:
             if g_col not in cols:
                 errors.append(f"{aid}: group_col `{g_col}` not in columns")
@@ -1895,6 +1964,8 @@ def _calculate(
                 if p_sens is not None
                 else "Selected test has no estimable variation after trimming",
             }
+        if plot_out is not None:
+            plot_out[aid] = {"kind": "two_group_comparison", "groups_raw": {ga: list(xa), gb: list(xb)}}
         res.update(
             {
                 "y_col": y_col,
@@ -2020,9 +2091,18 @@ def _calculate(
         eps_sq = max(0.0, (h_stat - k + 1.0) / (N - k)) if N > k else 0.0
         g_moments = {g: _moments(v) for g, v in valid_groups.items()}
         all_normal = all(m["normality_assessment"] == "approx_normal" for m in g_moments.values())
+        lev_p = (res.get("levene_median") or {}).get("p_value")
         recommended = method
         if method == "auto":
-            recommended = "welch_anova" if all_normal and welch else "kruskal_wallis"
+            if all_normal:
+                if lev_p is not None and lev_p >= 0.05 and ms_w > 0:
+                    recommended = "one_way_anova"
+                elif welch:
+                    recommended = "welch_anova"
+                else:
+                    recommended = "kruskal_wallis"
+            else:
+                recommended = "kruskal_wallis"
         if (recommended == "one_way_anova" and not ms_w) or (
             recommended == "welch_anova" and welch is None
         ):
@@ -2109,6 +2189,10 @@ def _calculate(
                 for rk_i, idx_i in enumerate(ord_i):
                     rmax = max(rmax, min(1.0, raw_pw[idx_i][p_key] * (m_pw - rk_i)))
                     raw_pw[idx_i][adj_key] = rmax
+            dunn_map = vx.dunn_posthoc_holm(valid_groups, _average_ranks, _norm_sf_two_sided)
+            for item in raw_pw:
+                k_dunn = item["pair"].replace(" - ", " vs ")
+                item["p_dunn_holm"] = dunn_map.get(k_dunn)
             pairwise_posthoc = raw_pw
 
         sens_mg: dict[str, Any] | None = None
@@ -2172,6 +2256,10 @@ def _calculate(
                 reason="No variation or insufficient observations in trimmed groups",
             )
 
+        if plot_out is not None:
+            plot_out[aid] = {"kind": "multi_group_comparison", "groups_raw": {g: list(v) for g, v in valid_groups.items()}}
+        eta_ci = vx.olkin_finn_r2_ci(eta_sq, N, k - 1)
+        eps_ci = vx.olkin_finn_r2_ci(eps_sq, N, k - 1)
         res.update(
             {
                 "y_col": y_col,
@@ -2189,6 +2277,7 @@ def _calculate(
                     "df_within": df_w,
                     "p_value": p_anova,
                     "eta_squared": round(eta_sq, 6),
+                    "eta_squared_ci95": eta_ci,
                     "omega_squared": round(omega_sq, 6),
                 },
                 "kruskal_wallis": {
@@ -2196,6 +2285,7 @@ def _calculate(
                     "df": k - 1,
                     "p_value": p_kw,
                     "epsilon_squared": round(eps_sq, 6),
+                    "epsilon_squared_ci95": eps_ci,
                 },
                 "pairwise_posthoc": pairwise_posthoc,
                 "sensitivity_without_iqr_outliers": sens_mg,
@@ -2578,15 +2668,42 @@ def _calculate(
                 warnings.append(
                     f"{aid}: Breusch-Pagan heteroscedasticity detected (LM={bp_lm:.4f}, df={df_reg}, p={bp_p:.4g}); interpret classical OLS SEs with caution"
                 )
+        cooks_info = vx.cooks_distance_ols(X_mat, inv, resids, mse)
+        cooks_vals = cooks_info.pop("cooks_d_values", [])
+        r2_ci = vx.olkin_finn_r2_ci(r2, n, df_reg)
+        cooks_refit: dict[str, Any] | None = None
+        if cooks_info["n_influential"] > 0 and (n - cooks_info["n_influential"]) > p_dim + 2:
+            hi_set = {i for i, d in enumerate(cooks_vals) if d > cooks_info["threshold_4_over_n"]}
+            X_ref = [row for i, row in enumerate(X_mat) if i not in hi_set]
+            y_ref = [v for i, v in enumerate(yc) if i not in hi_set]
+            XtX_r = [[math.fsum(row[a] * row[b] for row in X_ref) for b in range(p_dim)] for a in range(p_dim)]
+            Xty_r = [math.fsum(row[a] * v for row, v in zip(X_ref, y_ref)) for a in range(p_dim)]
+            fit_r = _solve_linear_system(XtX_r, Xty_r)
+            if fit_r is not None:
+                res_r = [v - math.fsum(a * b for a, b in zip(row, fit_r)) for v, row in zip(y_ref, X_ref)]
+                sse_r = math.fsum(e * e for e in res_r)
+                mu_yr = statistics.fmean(y_ref)
+                sst_r = math.fsum((v - mu_yr) ** 2 for v in y_ref)
+                r2_r = max(0.0, 1.0 - sse_r / sst_r) if sst_r > 0 else 0.0
+                nr = len(y_ref)
+                adj_r2_r = 1.0 - (1.0 - r2_r) * (nr - 1) / max(1, nr - p_dim)
+                cooks_refit = {
+                    "n_refit": nr,
+                    "influential_excluded": n - nr,
+                    "r_squared_refit": round(r2_r, 6),
+                    "adj_r_squared_refit": round(adj_r2_r, 6),
+                    "r2_delta": round(r2_r - r2, 6),
+                }
         if plot_out is not None:
             fitted_vals = [yv - ev for yv, ev in zip(y_vec, resids)]
-            plot_out[aid] = {"kind": "ols_regression", "fitted": fitted_vals, "resids": list(resids)}
+            plot_out[aid] = {"kind": "ols_regression", "fitted": fitted_vals, "resids": list(resids), "cooks_d": cooks_vals}
         res.update(
             {
                 "y_col": y_col,
                 "x_cols": x_cols,
                 "n_complete": n,
                 "r_squared": round(r2, 6),
+                "r_squared_ci95": r2_ci,
                 "adj_r_squared": round(adj_r2, 6),
                 "rmse": rmse,
                 "f_stat": round(f_stat, 6),
@@ -2597,6 +2714,8 @@ def _calculate(
                 "high_vif_features": high_vifs,
                 "breusch_pagan": bp_diag,
                 "residual_shapiro": shapiro_res,
+                "cooks_distance": cooks_info,
+                "sensitivity_cooks_d_refit": cooks_refit,
                 "primary_p_value": p_model,
                 "primary_effect_size": f"R2={r2:.4f}; adj_R2={adj_r2:.4f}; RMSE={rmse:.4f}",
                 "coefficients": coefs,
@@ -2716,6 +2835,7 @@ def _calculate(
             n2 = row_tot[rl[1]]
             if n1 > 0 and n2 > 0:
                 rd_block = _newcombe_risk_diff_ci(k1, n1, k2, n2)
+                rd_block["odds_ratio_woolf"] = vx.woolf_or_ci(k1, n1 - k1, k2, n2 - k2)
                 rd_block.update(
                     {
                         "group_a": rl[0],
@@ -2986,7 +3106,7 @@ def _run_analysis(spec_item, input_dir, plot_out=None):
     if estimate:
         r["estimate_summary"] = estimate
     if r.get("source_row_count") is not None and "included_source_rows" in r:
-        restored = r["included_source_rows"] + r.get("excluded_rows", 0) + r.get("dedup_removed", 0)
+        restored = r["included_source_rows"] + r.get("excluded_rows", 0) + r.get("dedup_removed", 0) + r.get("where_excluded_rows", 0)
         if restored != r["source_row_count"]:
             err.append(aid + ": source, exclusions and exact duplicates do not reconcile")
             r["status"] = "failed"
@@ -2994,26 +3114,25 @@ def _run_analysis(spec_item, input_dir, plot_out=None):
             r["rows_reconciled"] = True
     if "practical_threshold" in spec_item:
         limit = _to_float(spec_item["practical_threshold"])
-        if (
-            not limit
-            or limit < 0
-            or r.get("recommended_test")
-            not in (
-                "paired_t",
-                "paired_sign",
-                "welch_t",
-                "mann_whitney_u",
-                "pearson",
-                "spearman",
-                "fisher_exact",
-                "pearson_chi2",
-            )
-        ):
-            err.append(
-                aid
-                + ": positive practical_threshold requires a paired, two-group, binary, or correlation analysis"
-            )
+        if not limit or limit < 0:
+            err.append(aid + ": practical_threshold must be a positive number")
             r["status"] = "failed"
+        elif r.get("recommended_test") not in (
+            "paired_t",
+            "paired_sign",
+            "welch_t",
+            "mann_whitney_u",
+            "pearson",
+            "spearman",
+            "fisher_exact",
+            "pearson_chi2",
+        ):
+            warn.append(
+                aid + f": practical_threshold={limit} is advisory for `{r.get('recommended_test')}`; evaluate domain scale against effect-size 95% CI."
+            )
+            r["practical_assessment"] = dict(
+                threshold=limit, unit=(estimate or {}).get("unit", ""), interval_relation="advisory_non_scalar_contrast"
+            )
         elif estimate:
             ci = estimate.get("ci95")
             relation = "interval unavailable"
@@ -3196,6 +3315,7 @@ def cmd_init(args: argparse.Namespace) -> int:
                     cols, rows, err = _load_table_rows(input_dir, rel, tb)
                     if not err:
                         prof = _profile_rows(cols, rows)
+                        prof["sqlite_schema"] = vx.inspect_sqlite_schema(p, tb)
                         profiles.append({"source_rel": rel, "table_name": tb, **prof})
                         total_r += prof["row_count"]
                 inventory.append(
@@ -3324,15 +3444,22 @@ def cmd_init(args: argparse.Namespace) -> int:
     )
     for pr in profiles:
         tb_lbl = f" [table=`{pr['table_name']}`]" if pr["table_name"] else ""
+        fdup_s = f", feature_dups_ignoring_{pr.get('ignored_id_columns', [])}=`{pr.get('feature_duplicate_rows', 0)}`" if pr.get("feature_duplicate_rows") else ""
         digest.append(
-            f"### `{pr['source_rel']}`{tb_lbl} — rows=`{pr['row_count']}`, duplicate_rows=`{pr['duplicate_rows']}`"
+            f"### `{pr['source_rel']}`{tb_lbl} — rows=`{pr['row_count']}`, duplicate_rows=`{pr['duplicate_rows']}`{fdup_s}"
         )
+        if pr.get("sqlite_schema"):
+            sch_s = ", ".join(f"{c['name']}:{c['type']}{'(PK)' if c['pk'] else ''}" for c in pr["sqlite_schema"][:16])
+            digest.append(f"- SQLite schema (`PRAGMA table_info`): {sch_s}")
         for cs in pr["columns"][:18]:
             if cs["kind"] == "numeric":
+                sw_s = f", shapiro_p={vx.fmt4(cs.get('shapiro_p'))}" if cs.get("shapiro_p") is not None else ""
+                ig_s = " [INTEGER_GROUP_CANDIDATE]" if cs.get("low_cardinality_int_group") else ""
+                z_s = f", zeros={cs.get('zero_count', 0)}({cs.get('zero_pct', 0)}%)" if cs.get("zero_count") else ""
                 digest.append(
-                    f"- `{cs['column']}` (numeric): n={cs['non_missing']}, missing={cs['missing']} ({cs['missing_pct']}pct), "
-                    f"mean={cs['mean']}, sd={cs['sd']}, median={cs['median']}, IQR=[{cs['q1']}, {cs['q3']}], "
-                    f"skew={cs['skewness']}, outliers={cs['iqr_outlier_count']}, norm={cs['normality_assessment']}, zero_var={cs['zero_variance']}"
+                    f"- `{cs['column']}` (numeric{ig_s}): n={cs['non_missing']}, missing={cs['missing']} ({cs['missing_pct']}%){z_s}, "
+                    f"mean={vx.fmt4(cs['mean'])}, sd={vx.fmt4(cs['sd'])}, median={vx.fmt4(cs['median'])}, IQR=[{vx.fmt4(cs['q1'])}, {vx.fmt4(cs['q3'])}], "
+                    f"skew={cs['skewness']}, outliers={cs['iqr_outlier_count']}{sw_s}, norm={cs['normality_assessment']}, zero_var={cs['zero_variance']}"
                 )
             else:
                 digest.append(
@@ -3376,14 +3503,17 @@ def cmd_init(args: argparse.Namespace) -> int:
         id_like_0 = {
             c["column"] for c in p0["columns"] if _is_id_like_col(c, int(p0.get("row_count") or 0))
         }
+        int_grp_0 = {
+            c["column"] for c in p0["columns"] if c.get("low_cardinality_int_group")
+        }
         num_cols_all = [
-            c["column"] for c in p0["columns"] if c["kind"] == "numeric" and not c.get("zero_variance")
+            c["column"] for c in p0["columns"] if c["kind"] == "numeric" and not c.get("zero_variance") and c["column"] not in int_grp_0
         ]
         num_cols = [c for c in num_cols_all if c not in id_like_0] or num_cols_all
         cat_cols = [
             c["column"]
             for c in p0["columns"]
-            if c["kind"] == "categorical" and 2 <= c.get("unique_count", 0) <= 10
+            if (c["kind"] == "categorical" and 2 <= c.get("unique_count", 0) <= 10) or c["column"] in int_grp_0
         ]
         if num_cols:
             starter_analyses.append(
@@ -3479,6 +3609,8 @@ def cmd_init(args: argparse.Namespace) -> int:
         "case_id": cid,
         "study_design": "observational_dataset",
         "dataset_provenance_notes": "Estimates use the supplied tables. See the provenance audit for source files and SHA-256 digests.",
+        "executive_summary": "",
+        "manual_confirmation_items": [],
         "cleaning_rules": [
             {
                 "rule_id": "CR01",
@@ -3998,6 +4130,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             "analysis_id",
             "analysis_type",
             "recommended_test",
+            "group_normality_min_p",
             "levene_p",
             "breusch_pagan_p",
             "resid_normality_p",
@@ -4030,8 +4163,16 @@ def cmd_build(args: argparse.Namespace) -> int:
         rdiag = r.get("residual_diagnostics") or {}
         sp_p = r.get("significance_vs_practical") or {}
         rn_p = rsh.get("p_value") if rsh.get("p_value") is not None else rdiag.get("jb_p_value", "")
+        grp_ps: list[float] = []
+        for g_blk in [r.get("stats_a"), r.get("stats_b"), *(list((r.get("by_group") or {}).values())), r.get("overall")]:
+            if isinstance(g_blk, dict):
+                gp = g_blk.get("shapiro_p") if g_blk.get("shapiro_p") is not None else g_blk.get("jb_p_value")
+                if gp is not None:
+                    grp_ps.append(float(gp))
+        grp_norm_min_p = min(grp_ps) if grp_ps else ""
         sw.writerow(
             {
+                "group_normality_min_p": grp_norm_min_p,
                 "trimmed_method": sn.get("primary_test"),
                 "n_trimmed": sn.get("n_trimmed"),
                 "direction_consistent": sn.get("direction_consistent"),
@@ -4064,11 +4205,22 @@ def cmd_build(args: argparse.Namespace) -> int:
     sens_csv_text = sens_buf.getvalue()
     write_text_lf(output_dir / "statistical-assumptions-and-sensitivity.csv", sens_csv_text)
 
-    diag_charts = _emit_diagnostic_charts(
-        computed_results, analyses_spec, input_dir, output_dir, plot_payloads=plot_payloads
+    diag_charts, chart_rationales = diag_plots.emit_diagnostic_suite(
+        computed_results, output_dir, plot_payloads=plot_payloads
+    )
+    prof_path = work_dir / "data-profile.json"
+    profiles_list = read_json_strict(prof_path).get("profiles", []) if prof_path.is_file() else []
+    exec_summary, ci_guard_note, manual_confirmations = vx.build_executive_summary_and_confirmations(
+        computed_results,
+        profiles_list,
+        warnings,
+        study_design,
+        str(spec.get("executive_summary", "") or ""),
+        spec.get("manual_confirmation_items") if isinstance(spec.get("manual_confirmation_items"), list) else [],
+        answer_text,
     )
 
-    # Export statistical-report.md
+    # Export statistical-report.md (Executive Summary first, clean 4-sig-fig formatting, zero raw Python dicts)
     md_lines = [
         f"# Statistical Analysis & Interpretation Report — `{cid}`",
         "",
@@ -4076,14 +4228,22 @@ def cmd_build(args: argparse.Namespace) -> int:
         f"- **Study Design**: `{study_design}`",
         f"- **Provenance**: {spec.get('dataset_provenance_notes', '')}",
         "",
-        "## 1. Data Cleaning & Quality Rules",
+        "## 1. Executive Summary & Scientific Conclusions",
+        "",
+        exec_summary,
+        "",
+        "### 1b. Confidence Interval Semantics & Items Requiring Manual Confirmation",
+        f"- **CI Interpretation Guard**: {ci_guard_note}",
     ]
+    for mc in manual_confirmations:
+        md_lines.append(f"- **Manual Confirmation**: {mc}")
+    md_lines.extend(["", "## 2. Data Cleaning & Quality Rules"])
     for cr in cleaning_rules:
         if isinstance(cr, dict):
             md_lines.append(
                 f"- **{cr.get('rule_id', 'CR')}** (`{cr.get('target', '')}`): {cr.get('policy', '')} — *{cr.get('rationale', '')}*"
             )
-    md_lines.extend(["", "## 2. Computed Statistical Analyses"])
+    md_lines.extend(["", "## 3. Computed Statistical Analyses"])
 
     def _fmt_p(val: Any) -> str:
         if val is None:
@@ -4121,10 +4281,12 @@ def cmd_build(args: argparse.Namespace) -> int:
             md_lines.append(
                 f"- Field {col} — {info['missing']} missing, {info['invalid_numeric']} invalid numeric values"
             )
+        if r.get("transforms"):
+            md_lines.append("- Transforms / Subset filters: " + "; ".join(r["transforms"]))
         if "group_counts" in r:
-            md_lines.append("- Valid outcomes by group — " + str(r["group_counts"]))
+            md_lines.append("- Valid outcomes by group — " + vx.fmt_kv_inline(r["group_counts"]))
         if "levene_median" in r:
-            md_lines.append("- Median-centered Levene diagnostic — " + str(r["levene_median"]))
+            md_lines.append("- Variance homogeneity — " + vx.fmt_levene(r["levene_median"]))
         if r.get("inferential"):
             md_lines.append(
                 f"- Recommended test: `{r.get('recommended_test', '')}` | primary p=`{_fmt_p(r.get('primary_p_value'))}` | Holm-adjusted p=`{_fmt_p(r.get('p_value_holm', r.get('primary_p_value')))}`"
@@ -4133,32 +4295,37 @@ def cmd_build(args: argparse.Namespace) -> int:
         if r.get("welch_t"):
             w = r["welch_t"]
             md_lines.append(
-                f"- {r['group_a']} minus {r['group_b']} mean difference {w['mean_diff']:.8g}, Welch 95% CI {w['ci95_diff']}. This interval concerns the mean, independent of the rank test."
+                f"- {r['group_a']} minus {r['group_b']} mean difference {vx.fmt4(w['mean_diff'])}, Welch 95% CI {vx.fmt_ci(w['ci95_diff'])}. (Population mean difference interval, not individual spread.)"
             )
         if "ci95_diff" in r:
             md_lines.append(
-                f"- {r['contrast']} mean difference {r['mean_diff']:.8g}, paired 95% CI {r['ci95_diff']}, df {r['df']}"
+                f"- {r['contrast']} mean difference {vx.fmt4(r['mean_diff'])}, paired 95% CI {vx.fmt_ci(r['ci95_diff'])}, df={r['df']}"
+            )
+        if r.get("wilcoxon_signed_rank"):
+            wx = r["wilcoxon_signed_rank"]
+            md_lines.append(
+                f"- Wilcoxon signed-rank companion (`{wx['method']}`, n_nonzero={wx['n_nonzero']}): W={vx.fmt4(wx['w_stat'])}, p=`{_fmt_p(wx['p_value'])}`"
             )
         if "spearman" in r:
             bci = r["spearman"].get("bootstrap_ci95")
-            bci_txt = f"; bootstrap 95% CI {bci}" if bci else ""
+            bci_txt = f"; bootstrap 95% CI {vx.fmt_ci(bci)}" if bci else ""
             md_lines.append(
-                f"- Spearman rho {r['spearman']['rho']:.8g} ({r['spearman']['method']}{bci_txt}). The Fisher interval applies to Pearson r only."
+                f"- Spearman rho {vx.fmt4(r['spearman']['rho'])} ({r['spearman']['method']}{bci_txt}). Fisher interval applies to Pearson r only."
             )
         if r.get("mann_whitney_u") and r["mann_whitney_u"].get("bootstrap_ci95_median_diff"):
             mw = r["mann_whitney_u"]
             md_lines.append(
-                f"- Non-parametric median difference {mw['median_diff']} (bootstrap 95% CI {mw['bootstrap_ci95_median_diff']})."
+                f"- Non-parametric median difference {vx.fmt4(mw['median_diff'])} (bootstrap 95% CI {vx.fmt_ci(mw['bootstrap_ci95_median_diff'])})."
             )
         if r.get("snapshot_parity"):
             comp = r["snapshot_parity"]
             md_lines.append(f"- Declared secondary snapshot {comp.get('compared_with')}: {comp['status']}.")
         if r.get("sensitivity_iqr"):
-            md_lines.append("- Group-wise 1.5 IQR sensitivity, retained counts: " + str(r["sensitivity_iqr"]["retained_by_group"]))
+            md_lines.append("- Group-wise 1.5 IQR sensitivity, retained counts: " + vx.fmt_kv_inline(r["sensitivity_iqr"]["retained_by_group"]))
         if r.get("hedges_g_uncertainty"):
             gu = r["hedges_g_uncertainty"]
             md_lines.append(f"- Hedges g, 95% within-group percentile interval: "
-                            f"{gu['ci95'] if gu['ci95'] is not None else gu.get('reason')}. "
+                            f"{vx.fmt_ci(gu['ci95']) if gu['ci95'] is not None else gu.get('reason')}. "
                             f"{gu['valid_draws']}/{gu['draws']} usable draws, seed {gu['seed']}.")
         if r.get("sensitivity_without_iqr_outliers"):
             sn = r["sensitivity_without_iqr_outliers"]
@@ -4169,16 +4336,18 @@ def cmd_build(args: argparse.Namespace) -> int:
             )
         if r.get("risk_difference"):
             rd = r["risk_difference"]
+            woolf = rd.get("odds_ratio_woolf") or {}
+            woolf_s = f" (Woolf 95% CI {vx.fmt_ci(woolf.get('ci95'))})" if woolf.get("ci95") else ""
             md_lines.append(
                 f"- Binary risk difference ({rd['contrast']}, event=`{rd['event_level']}`): "
-                f"RD={rd['risk_diff']:.6g}, Newcombe-Wilson 95% CI {rd['ci95']}, OR={rd['odds_ratio']}, Fisher p=`{_fmt_p(rd['fisher_p_value'])}`."
+                f"RD={vx.fmt4(rd['risk_diff'])}, Newcombe-Wilson 95% CI {vx.fmt_ci(rd['ci95'])}, OR={vx.fmt4(rd['odds_ratio'])}{woolf_s}, Fisher p=`{_fmt_p(rd['fisher_p_value'])}`."
             )
         if r.get("sign_test"):
             st = r["sign_test"]
             md_lines.append(
                 f"- Paired sign test (raw N={st['n_pairs']}, non-tie n_nonzero={st['n_nonzero']}, ties={st['n_ties']}): "
-                f"pos={st['n_positive']}, neg={st['n_negative']}, p_pos={st['positive_proportion']}, "
-                f"Clopper-Pearson 95% CI {st['clopper_pearson_ci95_proportion']}, exact p=`{_fmt_p(st['p_value'])}`."
+                f"pos={st['n_positive']}, neg={st['n_negative']}, p_pos={vx.fmt4(st['positive_proportion'])}, "
+                f"Clopper-Pearson 95% CI {vx.fmt_ci(st['clopper_pearson_ci95_proportion'])}, exact p=`{_fmt_p(st['p_value'])}`."
             )
         if r.get("leave_one_out_sensitivity"):
             loo = r["leave_one_out_sensitivity"]
@@ -4189,31 +4358,38 @@ def cmd_build(args: argparse.Namespace) -> int:
             )
             md_lines.append(
                 f"- Leave-one-{loo['unit_kind']}-out sensitivity (n={loo['n_units_tested']}): "
-                f"range=[{loo['min_effect_without']}, {loo['max_effect_without']}], max_abs_change={loo['max_abs_change']}, "
+                f"range=[{vx.fmt4(loo['min_effect_without'])}, {vx.fmt4(loo['max_effect_without'])}], max_abs_change={vx.fmt4(loo['max_abs_change'])}, "
                 f"direction_flips={loo['direction_flips_count']}, zero_crossings={loo['zero_crossings_count']}{th_txt}."
             )
         if r.get("recommended_test") == "welch_anova" and r.get("welch_anova"):
             wa = r["welch_anova"]
             md_lines.append(
-                f"- Welch F({wa['df_between']}, {wa['df_within']:.6g}) = {wa['f_stat']:.8g}. Eta and omega describe the ordinary ANOVA decomposition."
+                f"- Welch F({wa['df_between']}, {vx.fmt4(wa['df_within'])}) = {vx.fmt4(wa['f_stat'])}. Eta-squared 95% CI {vx.fmt_ci((r.get('one_way_anova') or {}).get('eta_squared_ci95'))}."
+            )
+        if r.get("recommended_test") == "kruskal_wallis" and r.get("kruskal_wallis"):
+            kw = r["kruskal_wallis"]
+            md_lines.append(
+                f"- Kruskal-Wallis H({kw['df']}) = {vx.fmt4(kw['h_stat'])}, epsilon-squared = {vx.fmt4(kw['epsilon_squared'])} (95% CI {vx.fmt_ci(kw.get('epsilon_squared_ci95'))})."
             )
         if r.get("pairwise_posthoc"):
-            md_lines.append("- Pairwise post-hoc. Holm-adjusted p values, unadjusted 95% Welch mean-difference intervals:")
+            md_lines.append("- Pairwise post-hoc (Holm-adjusted Welch, MWU, and Dunn p values; unadjusted 95% Welch mean-difference CIs):")
             for pw in r["pairwise_posthoc"][:15]:
+                dunn_s = f", p_dunn_holm={_fmt_p(pw['p_dunn_holm'])}" if pw.get("p_dunn_holm") is not None else ""
                 md_lines.append(
-                    f"  - `{pw['pair']}`: mean_diff={pw['mean_diff']}, CI={pw.get('mean_diff_ci95')}, d={pw['cohen_d']}, rb={pw['rank_biserial_r']}, p_welch_holm={_fmt_p(pw['p_welch_holm'])}, p_mwu_holm={_fmt_p(pw['p_mwu_holm'])}"
+                    f"  - `{pw['pair']}`: mean_diff={vx.fmt4(pw['mean_diff'])}, CI={vx.fmt_ci(pw.get('mean_diff_ci95'))}, d={vx.fmt4(pw['cohen_d'])}, rb={vx.fmt4(pw['rank_biserial_r'])}, p_welch_holm={_fmt_p(pw['p_welch_holm'])}, p_mwu_holm={_fmt_p(pw['p_mwu_holm'])}{dunn_s}"
                 )
         if r.get("durbin_watson") is not None:
             bp = r.get("breusch_pagan") or {}
             rsh = r.get("residual_shapiro") or {}
             rdiag = r.get("residual_diagnostics") or {}
+            cd = r.get("cooks_distance") or {}
             bp_txt = (
-                f", Breusch-Pagan LM={bp['lm_stat']} (df={bp['df']}, p={_fmt_p(bp['p_value'])}, heteroscedastic={bp['heteroscedastic_alpha05']})"
+                f", Breusch-Pagan LM={vx.fmt4(bp['lm_stat'])} (df={bp['df']}, p={_fmt_p(bp['p_value'])}, heteroscedastic={bp['heteroscedastic_alpha05']})"
                 if bp
                 else ""
             )
             rn_txt = (
-                f", Resid Shapiro-Wilk W={rsh['w_stat']} (p={_fmt_p(rsh['p_value'])})"
+                f", Resid Shapiro-Wilk W={vx.fmt4(rsh['w_stat'])} (p={_fmt_p(rsh['p_value'])})"
                 if rsh
                 else (
                     f", Resid JB p={_fmt_p(rdiag['jb_p_value'])}"
@@ -4221,23 +4397,68 @@ def cmd_build(args: argparse.Namespace) -> int:
                     else ""
                 )
             )
-            md_lines.append(
-                f"- Regression diagnostics: Durbin-Watson={r['durbin_watson']}, VIF={r.get('vif', {})}{bp_txt}{rn_txt}"
+            cd_txt = (
+                f", Cook's D > 4/n count={cd['n_influential']} (max D={vx.fmt4(cd['max_cooks_d'])})"
+                if cd
+                else ""
             )
-        for term in r.get("coefficients", []):
-            extra_c = f", std_beta={term['std_beta']}" if term.get("std_beta") is not None else ""
-            if term.get("vif") is not None:
-                extra_c += f", VIF={term['vif']}"
-            if term.get("se_hc3") is not None:
-                extra_c += f", HC3 SE={term['se_hc3']:.6g}, HC3 95% CI {term.get('ci95_hc3')}"
             md_lines.append(
-                f"- {term['term']} estimate {term['estimate']:.8g}, 95% CI {term.get('ci95', 'unavailable')}{extra_c}"
+                f"- Regression diagnostics: R²={vx.fmt4(r.get('r_squared'))} (95% CI {vx.fmt_ci(r.get('r_squared_ci95'))}), Durbin-Watson={vx.fmt4(r['durbin_watson'])}, VIF=({vx.fmt_kv_inline(r.get('vif', {}))}){bp_txt}{rn_txt}{cd_txt}"
+            )
+            if r.get("sensitivity_cooks_d_refit"):
+                crf = r["sensitivity_cooks_d_refit"]
+                md_lines.append(
+                    f"- Cook's-D refit sensitivity (excluded {crf['influential_excluded']} rows, n={crf['n_refit']}): refit R²={vx.fmt4(crf['r_squared_refit'])} (adj R²={vx.fmt4(crf['adj_r_squared_refit'])}, ΔR²={vx.fmt4(crf['r2_delta'])})."
+                )
+        for term in r.get("coefficients", []):
+            extra_c = f", std_beta={vx.fmt4(term['std_beta'])}" if term.get("std_beta") is not None else ""
+            if term.get("vif") is not None:
+                extra_c += f", VIF={vx.fmt4(term['vif'])}"
+            if term.get("se_hc3") is not None:
+                extra_c += f", HC3 SE={vx.fmt4(term['se_hc3'])}, HC3 95% CI {vx.fmt_ci(term.get('ci95_hc3'))}"
+            md_lines.append(
+                f"- {term['term']}: estimate={vx.fmt4(term['estimate'])}, 95% CI {vx.fmt_ci(term.get('ci95'))}{extra_c}"
             )
         if "overall" in r:
             ov = r["overall"]
+            sw_s = f", Shapiro-Wilk p={_fmt_p(ov.get('shapiro_p'))}" if ov.get("shapiro_p") is not None else ""
             md_lines.append(
-                f"- Overall `{r.get('y_col')}`: n={ov['n']}, mean={ov['mean']} (SD={ov['sd']}, 95pct CI [{ov['ci95_low']}, {ov['ci95_high']}]), median={ov['median']} (IQR [{ov['q1']}, {ov['q3']}]), skew={ov['skewness']}, outliers={ov['iqr_outlier_count']}, normality=`{ov['normality_assessment']}`"
+                f"- Overall `{r.get('y_col')}`: n={ov['n']}, mean={vx.fmt4(ov['mean'])} (SD={vx.fmt4(ov['sd'])}, 95% CI [{vx.fmt4(ov['ci95_low'])}, {vx.fmt4(ov['ci95_high'])}]), median={vx.fmt4(ov['median'])} (IQR [{vx.fmt4(ov['q1'])}, {vx.fmt4(ov['q3'])}]), skew={vx.fmt4(ov['skewness'])}, outliers={ov['iqr_outlier_count']}{sw_s}, normality=`{ov['normality_assessment']}`"
             )
+            if r.get("by_group"):
+                md_lines.extend([
+                    "",
+                    f"| `{r.get('group_col', 'Group')}` | n | Mean ± SD | Median [Q1, Q3] | Shapiro p | Outliers |",
+                    "|---|---:|---|---|---:|---:|",
+                ])
+                for gk, gv in sorted(r["by_group"].items()):
+                    md_lines.append(
+                        f"| {gk} | {gv['n']} | {vx.fmt4(gv['mean'])} ± {vx.fmt4(gv['sd'])} | {vx.fmt4(gv['median'])} [{vx.fmt4(gv['q1'])}, {vx.fmt4(gv['q3'])}] | {_fmt_p(gv.get('shapiro_p'))} | {gv['iqr_outlier_count']} |"
+                    )
+        if r.get("numeric_summary"):
+            md_lines.extend([
+                "",
+                "| Variable | Unit | n | Missing | Zeros (%) | Mean ± SD | Median [Q1, Q3] | Skew | Shapiro p | Outliers |",
+                "|---|---|---:|---:|---:|---|---|---:|---:|---:|",
+            ])
+            for ns in r["numeric_summary"]:
+                md_lines.append(
+                    f"| `{ns['column']}` | {ns.get('unit') or '—'} | {ns['n']} | {ns['missing']} | {ns['zero_count']} ({ns['zero_pct']}%) | {vx.fmt4(ns['mean'])} ± {vx.fmt4(ns['sd'])} | {vx.fmt4(ns['median'])} [{vx.fmt4(ns['q1'])}, {vx.fmt4(ns['q3'])}] | {vx.fmt4(ns['skewness'])} | {_fmt_p(ns.get('shapiro_p'))} | {ns['iqr_outlier_count']} |"
+                )
+        if r.get("pairs"):
+            md_lines.extend([
+                "",
+                "| Pair | n | Pearson r | Spearman ρ | Holm p | BH p |",
+                "|---|---:|---:|---:|---:|---:|",
+            ])
+            for pr_item in r["pairs"][:15]:
+                md_lines.append(
+                    f"| `{pr_item['x_col']}` ~ `{pr_item['y_col']}` | {pr_item['n']} | {vx.fmt4(pr_item['pearson_r'])} | {vx.fmt4(pr_item['spearman_rho'])} | {_fmt_p(pr_item.get('p_holm'))} | {_fmt_p(pr_item.get('p_bh'))} |"
+                )
+            for sf in r.get("simpson_paradox_flags") or []:
+                md_lines.append(
+                    f"- **Simpson's Paradox Flag** (`{sf['pair']}`): overall r={sf['overall_r']} reverses sign within `{sf['group_col']}` ({vx.fmt_kv_inline(sf['within_group_r'])})."
+                )
         md_lines.append("")
 
     sv_rows = [r for r in computed_results if r.get("significance_vs_practical")]
@@ -4260,11 +4481,18 @@ def cmd_build(args: argparse.Namespace) -> int:
             )
         md_lines.append("")
     if diag_charts:
-        md_lines.extend(["## 2c. Lightweight Diagnostic Plots", *[f"- `{c}`" for c in diag_charts], ""])
+        md_lines.append("## 3c. Diagnostic Plots & Chart-Selection Rationale")
+        if chart_rationales:
+            md_lines.extend(["| Analysis | Chart Type | Files | Statistical Rationale |", "|---|---|---|---|"])
+            for cr_i in chart_rationales:
+                md_lines.append(f"| `{cr_i['analysis_id']}` | `{cr_i['chart_type']}` | `{cr_i['files']}` | {cr_i['rationale']} |")
+        if "diagnostic_overview.png" in diag_charts:
+            md_lines.append("- Composite preview contact sheet: `diagnostic_overview.png`")
+        md_lines.append("")
 
     if warnings:
         md_lines.extend(["### Analysis warnings", *["- " + w for w in warnings], ""])
-    md_lines.append("## 3. Evidence-Bound Interpretations & Limitations")
+    md_lines.append("## 4. Evidence-Bound Interpretations & Limitations")
     for cl in interpretations:
         if isinstance(cl, dict):
             md_lines.append(
@@ -4276,15 +4504,19 @@ def cmd_build(args: argparse.Namespace) -> int:
                 )
             if cl.get("assumptions_and_limits"):
                 md_lines.append(f"  - *Assumptions & limits*: {cl['assumptions_and_limits']}")
-    if answer_text:
-        md_lines.extend(["", "## 4. Executive Narrative", answer_text])
     write_text_lf(output_dir / "statistical-report.md", "\n".join(md_lines) + "\n")
 
     write_json_lf(output_dir / "statistics.snapshot.json", computed_results)
     import shutil
 
-    for source in [pathlib.Path(__file__), pathlib.Path(__file__).with_name("core_guardrails.py")]:
-        shutil.copyfile(source, output_dir / source.name)
+    for source in [
+        pathlib.Path(__file__),
+        pathlib.Path(__file__).with_name("core_guardrails.py"),
+        pathlib.Path(__file__).with_name("v75_extensions.py"),
+        pathlib.Path(__file__).with_name("diag_plots.py"),
+    ]:
+        if source.is_file():
+            shutil.copyfile(source, output_dir / source.name)
     write_text_lf(
         output_dir / "reproduce_stats.py",
         '"""Usage: python3 reproduce_stats.py INPUT NEW_DIRECTORY. Recompute from the source snapshot configuration."""\nimport sys,json\nfrom pathlib import Path\nsys.dont_write_bytecode=True\nroot=Path(__file__).resolve().parent\ninp=Path(sys.argv[1]) if len(sys.argv)>1 else Path("/input")\ndest=Path(sys.argv[2]) if len(sys.argv)>2 else root/"recomputed"\nimport hashlib\nfor rec in json.loads((root/"data-provenance-audit.json").read_text(encoding="utf8"))["input_files"]:\n    source=inp/rec["source_rel"]\n    if not source.is_file() or hashlib.sha256(source.read_bytes()).hexdigest()!=rec["sha256"]:raise ValueError("Input changed: "+str(source))\ndest.mkdir(exist_ok=False,parents=True)\nspec=json.loads((root/"stats-spec.snapshot.json").read_text(encoding="utf8"))\nimport stats_engine as engine\nitems=[]\nfor task in spec["analyses"]:\n    r,e,w=engine._run_analysis(task,inp)\n    if e:raise ValueError(e)\n    items.append(r)\nengine._apply_holm_bonferroni(items)\nengine.write_json_lf(dest/"recomputed.json",items)\nexpected=json.loads((root/"statistics.snapshot.json").read_text(encoding="utf8"))\nif items!=expected:raise ValueError("results changed; inspect recomputed.json")\nprint("Recomputed",len(items),"analyses; results match")\n',
@@ -4296,6 +4528,7 @@ def cmd_build(args: argparse.Namespace) -> int:
         "case_id": cid,
         "engine_version": ENGINE_VERSION,
         "generated_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        **vx.runtime_provenance(),
         "dataset_provenance_notes": spec.get("dataset_provenance_notes", ""),
         "source_parity": m_index.get("source_parity", []),
         "input_files": [
@@ -4402,7 +4635,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             nm = item.strip().removeprefix("/app/output/").removeprefix("./")
             if nm in pending_files or nm in produced_files:
                 continue
-            is_engine_owned = (nm in engine_owned) or (nm.startswith("diag_") and nm.endswith(".svg"))
+            is_engine_owned = (nm in engine_owned) or (nm.startswith("diag_") and nm.endswith((".svg", ".png"))) or nm == "diagnostic_overview.png"
             if (
                 not is_engine_owned
                 and (output_dir / nm).is_file()
@@ -4480,8 +4713,10 @@ def cmd_build(args: argparse.Namespace) -> int:
         ],
         "interpretations": interpretations,
         "exceptions": spec.get("exceptions", []),
-        "summary": answer_text
-        or f"Processed {len(computed_results)} analyses. {sum(bool(r.get('inferential')) for r in computed_results)} primary tests entered Holm adjustment. Review individual statuses and assumptions.",
+        "summary": exec_summary,
+        "ci_interpretation_note": ci_guard_note,
+        "manual_confirmation_items": manual_confirmations,
+        "chart_selection_rationale": chart_rationales,
         "deliverables": deliverables_list,
         "sources": [it["source_rel"] for it in m_index.get("inventory", []) if it.get("readable")],
         "uncertainty": [
